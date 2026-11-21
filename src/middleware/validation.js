@@ -491,6 +491,38 @@ const validationSchemas = {
     notes: Joi.string().max(1000).optional().allow('', null).trim()
   }),
 
+  fieldAccountLookupQuery: Joi.object({
+    meterNumber: Joi.string().max(100).required().trim(),
+    accountNumber: Joi.string().max(50).required().trim()
+  }),
+
+  // The completion rules are reportInstallation's. Customer fields are required
+  // only for an account not yet in the disco's list; the service checks that.
+  fieldInstallation: Joi.object({
+    accountNumber: Joi.string().max(50).required().trim(),
+    customerName: Joi.string().max(255).optional().allow('', null).trim(),
+    customerPhone: Joi.string().max(20).optional().allow('', null).trim(),
+    customerEmail: Joi.string().email().max(255).optional().allow('', null),
+    customerAddress: Joi.string().max(1000).optional().allow('', null).trim(),
+    region: Joi.string().max(100).optional().allow('', null).trim(),
+    area: Joi.string().max(100).optional().allow('', null).trim(),
+    feederName: Joi.string().max(150).optional().allow('', null).trim(),
+    transformerName: Joi.string().max(150).optional().allow('', null).trim(),
+    transformerCode: Joi.string().max(100).optional().allow('', null).trim(),
+    installationPosition: Joi.string().max(50).optional().allow('', null).trim()
+  }).concat(Joi.object({
+    meterNumber: Joi.string().max(100).required().trim()
+      .messages({ 'string.empty': 'meterNumber is required' }),
+    sealNumber: sealNumberRule,
+    installationDate: Joi.date().iso().optional().allow(null),
+    latitude: Joi.number().min(-90).max(90).optional().allow(null),
+    longitude: Joi.number().min(-180).max(180).optional().allow(null),
+    // Photos are hosted externally; we store and export the URL.
+    installationPhotoUrl: Joi.string().uri().max(2000).optional().allow('', null),
+    discoSupervisor: Joi.string().max(150).optional().allow('', null).trim(),
+    notes: Joi.string().max(1000).optional().allow('', null).trim()
+  })),
+
   reportInstallationFailure: Joi.object({
     reason: Joi.string().min(3).max(1000).required().trim()
       .messages({ 'string.empty': 'A reason is required' })

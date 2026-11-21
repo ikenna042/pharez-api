@@ -338,6 +338,81 @@ router.get(
 
 /**
  * @swagger
+ * /installations/me/account-lookup:
+ *   get:
+ *     summary: Check an account before installing a meter you hold (INSTALLER)
+ *     description: >
+ *       The disco is the meter's. state is NEW (not in the disco's list: enter
+ *       the customer), AVAILABLE (pending and unassigned: its customer details
+ *       are returned), YOURS (already your open job) or UNAVAILABLE (with a
+ *       reason; nothing about another installer's job is shown).
+ *     tags: [Installations]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - { in: query, name: meterNumber, required: true, schema: { type: string } }
+ *       - { in: query, name: accountNumber, required: true, schema: { type: string } }
+ *     responses:
+ *       200:
+ *         description: "{ state, discoCode, meterType, reason?, job? }"
+ *       400:
+ *         description: The meter is not assigned to you
+ *       403:
+ *         description: Not profiled for the meter's disco
+ */
+router.get(
+  '/me/account-lookup',
+  authenticate,
+  authorize(['INSTALLER']),
+  validateQuery(schemas.fieldAccountLookupQuery),
+  installationController.lookupFieldAccount
+);
+
+/**
+ * @swagger
+ * /installations/me/install:
+ *   post:
+ *     summary: Complete an installation from a meter you hold (INSTALLER)
+ *     description: >
+ *       For an account with no job assigned to you. A new account is created
+ *       with the customer details given (name, phone and address required); a
+ *       pending, unassigned one is assigned to you; then it's completed with
+ *       the same rules as POST /installations/{id}/report, in one transaction.
+ *     tags: [Installations]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [accountNumber, meterNumber, sealNumber]
+ *             properties:
+ *               accountNumber: { type: string }
+ *               customerName: { type: string }
+ *               customerPhone: { type: string }
+ *               customerAddress: { type: string }
+ *               meterNumber: { type: string }
+ *               sealNumber: { type: string }
+ *     responses:
+ *       201:
+ *         description: Installation completed
+ *       400:
+ *         description: Validation, missing customer details, or a meter not assigned to you
+ *       409:
+ *         description: Account unavailable, or seal number already exists
+ */
+router.post(
+  '/me/install',
+  authenticate,
+  authorize(['INSTALLER']),
+  validate(schemas.fieldInstallation),
+  installationController.installFromMeter
+);
+
+/**
+ * @swagger
  * /installations/me/meters:
  *   get:
  *     summary: The meters currently in the calling installer's hands

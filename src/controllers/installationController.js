@@ -5,6 +5,7 @@ const InstallationRequest = require('../models/InstallationRequest');
 const ExportBatch = require('../models/ExportBatch');
 const InstallationExportService = require('../services/installationExportService');
 const InstallationCustomExportService = require('../services/installationCustomExportService');
+const FieldInstallationService = require('../services/fieldInstallationService');
 const { asyncHandler } = require('../middleware/errorHandler');
 const {
   canAccessDisco, resolveAccessibleDisco, resolveListScope, allowedDiscoIds
@@ -332,6 +333,39 @@ const reportInstallation = asyncHandler(async (req, res) => {
   });
 });
 
+// Installing from a meter in hand, with no job assigned first.
+const FIELD_FAILURES = {
+  METER_NOT_FOUND: () => [404, 'Meter not found'],
+  METER_NOT_YOURS: () => [400, 'That meter is not assigned to you'],
+  DISCO_NOT_PROFILED: (r) => [403, `You aren't profiled for ${r.discoCode}, this meter's disco`],
+  MISSING_CUSTOMER_FIELDS: (r) => [400, `This account is new. Enter the ${r.missing.join(', ')}.`],
+  ACCOUNT_UNAVAILABLE: (r) => [409, r.reason]
+};
+
+const sendFieldFailure = (res, result) => {
+  const map = FIELD_FAILURES[result.error] || REPORT_FAILURES[result.error];
+  const [status, message] = map(result);
+  return res.status(status).json({ success: false, message, ...(result.missing ? { missing: result.missing } : {}) });
+};
+
+const lookupFieldAccount = asyncHandler(async (req, res) => {
+  const q = req.validatedQuery || req.query;
+  const result = await FieldInstallationService.lookup(req.user, q);
+  if (result.error) return sendFieldFailure(res, result);
+  return res.json({ success: true, data: result });
+});
+
+const installFromMeter = asyncHandler(async (req, res) => {
+  const result = await FieldInstallationService.install(req.user, req.body);
+  if (result.error) return sendFieldFailure(res, result);
+
+  return res.status(201).json({
+    success: true,
+    message: `Installation completed with meter ${result.meterNumber}`,
+    data: result.request
+  });
+});
+
 const reportFailure = asyncHandler(async (req, res) => {
   const failed = await InstallationRequest.recordFailure(req.params.id, req.user.id, req.body.reason);
 
@@ -469,6 +503,8 @@ module.exports = {
   getMyMeters,
   startInstallation,
   reportInstallation,
+  lookupFieldAccount,
+  installFromMeter,
   reportFailure,
   exportInstallationResponse,
   listExportBatches,
