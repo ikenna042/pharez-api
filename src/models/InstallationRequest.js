@@ -376,10 +376,10 @@ class InstallationRequest {
   }
 
   /**
-   * The core write of the whole flow. One transaction, both rows locked.
-   *
-   * Returns a discriminated result rather than throwing, so the controller maps
-   * each refusal to its own HTTP status.
+   * The core write of the whole flow, on the caller's open transaction: locks
+   * the request and the meter, checks every rule, prices the job and records
+   * it. Returns { row, meterNumber }, or { error } for the caller to map; on
+   * an error nothing has been written, and the caller rolls back.
    *
    * The assigned installer completes their own job; a SUPERVISOR, ADMIN or
    * SUPERADMIN may complete it on their behalf (byAssignee false, disco access
@@ -387,153 +387,155 @@ class InstallationRequest {
    * of record (installed_by) and completedById records who submitted. The meter
    * must be in the installer's hands, whoever submits.
    */
-  static async recordInstallation({
+  static async recordInstallationTx(client, {
     requestId, completedById, byAssignee, meterNumber, sealNumber, installationDate,
     latitude, longitude, installationPhotoUrl, discoSupervisor, notes
   }) {
     const Meter = require('./Meter');
+
+    const requestResult = await client.query(
+      'SELECT * FROM installation_request WHERE id = $1 FOR UPDATE',
+      [requestId]
+    );
+
+    if (requestResult.rows.length === 0) {
+      return { error: 'REQUEST_NOT_FOUND' };
+    }
+
+    const request = requestResult.rows[0];
+    const installerId = request.assigned_to;
+
+    if (byAssignee && String(installerId) !== String(completedById)) {
+      return { error: 'NOT_ASSIGNED_TO_YOU' };
+    }
+
+    if (!ALLOWED_FROM.INSTALLED.includes(request.status)) {
+      return { error: 'ILLEGAL_TRANSITION', status: request.status };
+    }
+
+    if (await this.isSealTaken(client, sealNumber, requestId)) {
+      return { error: 'SEAL_EXISTS' };
+    }
+
+    const meterResult = await client.query(
+      'SELECT * FROM meters WHERE meter_number = $1 FOR UPDATE',
+      [meterNumber]
+    );
+
+    if (meterResult.rows.length === 0) {
+      return { error: 'METER_NOT_FOUND' };
+    }
+
+    const meter = meterResult.rows[0];
+
+    if (meter.assignment_status !== 'ASSIGNED' || String(meter.assigned_to) !== String(installerId)) {
+      return {
+        error: byAssignee ? 'METER_NOT_YOURS' : 'METER_NOT_INSTALLERS',
+        assignmentStatus: meter.assignment_status
+      };
+    }
+
+    // Meter stock belongs to a disco: one disco's meter can't go on another
+    // disco's job, even if the same installer holds both.
+    if (meter.disco_id !== request.disco_id) {
+      return { error: 'METER_WRONG_DISCO' };
+    }
+
+    if (request.meter_type && meter.phase_type && request.meter_type !== meter.phase_type) {
+      return { error: 'PHASE_MISMATCH', required: request.meter_type, provided: meter.phase_type };
+    }
+
+    await Meter.markUsedOnInstallation(client, meter.id, requestId);
+
+    await client.query(
+      `UPDATE meter_assignments
+       SET status = 'USED', installation_request_id = $1,
+           released_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       WHERE meter_id = $2 AND status = 'ASSIGNED'`,
+      [requestId, meter.id]
+    );
+
+    // Price the job from the live price book and freeze it onto the row.
+    // Resolved here rather than at read time because meter_types is edited in
+    // place with no history: valuing a past installation at today's price
+    // would silently restate closed months.
+    //
+    // Prices are per disco, so only this installation's disco's price list
+    // applies. meter_types.name is title case ('Single Phase') while
+    // installation_request.meter_type is upper case, hence upper(name). A
+    // partial unique index allows one active price per name per disco, so
+    // the ORDER BY is only a tiebreaker that should never be needed.
+    //
+    // Some discos' sheets (PHEDC) carry no meter type, so the job is priced
+    // by the phase of the meter actually installed, which is also recorded
+    // on the job below. Jobs that already have a meter type are unaffected.
+    const installedMeterType = request.meter_type || meter.phase_type || null;
+
+    const price = await client.query(
+      `SELECT id, amount FROM meter_types
+       WHERE is_active = true AND disco_id = $2 AND upper(name) = upper($1)
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [installedMeterType, request.disco_id]
+    );
+
+    const priceRow = price.rows[0] || null;
+
+    if (!priceRow) {
+      // Deliberately not fatal. An installer losing a field submission because
+      // an admin deactivated a price is worse than a gap finance can see and
+      // correct; the finance endpoints report these under missingAmountCount.
+      console.warn(
+        `[revenue] no active meter_types price for "${installedMeterType}" (disco ${request.disco_id}) ` +
+        `(installation_request ${requestId}); recording installation without an amount`
+      );
+    }
+
+    const updated = await client.query(
+      `UPDATE installation_request
+       SET status = 'INSTALLED',
+           meter_id = $1, meter_number = $2, seal_number = $3,
+           installation_date = $4, latitude = $5, longitude = $6,
+           installation_photo_url = $7, disco_supervisor = $8,
+           installation_notes = $9, installed_by = $10,
+           payment_amount = $11, meter_type_id = $12,
+           meter_type = COALESCE(meter_type, $14), completed_by = $15,
+           payment_status = 'EARNED', payment_source = 'PRICE_BOOK',
+           reported_at = CURRENT_TIMESTAMP, failure_reason = NULL,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $13
+       RETURNING *`,
+      [
+        meter.id, meter.meter_number, sealNumber || null,
+        installationDate || null, latitude ?? null, longitude ?? null,
+        installationPhotoUrl || null, discoSupervisor || null,
+        notes || null, installerId,
+        priceRow ? priceRow.amount : null,
+        priceRow ? priceRow.id : null,
+        requestId,
+        installedMeterType,
+        completedById
+      ]
+    );
+
+    return { row: updated.rows[0], meterNumber: meter.meter_number };
+  }
+
+  /** Complete an assigned job in its own transaction. See recordInstallationTx. */
+  static async recordInstallation(args) {
     const client = await pool.connect();
 
     try {
       await client.query('BEGIN');
-
-      const requestResult = await client.query(
-        'SELECT * FROM installation_request WHERE id = $1 FOR UPDATE',
-        [requestId]
-      );
-
-      if (requestResult.rows.length === 0) {
+      const result = await this.recordInstallationTx(client, args);
+      if (result.error) {
         await client.query('ROLLBACK');
-        return { error: 'REQUEST_NOT_FOUND' };
+        return result;
       }
-
-      const request = requestResult.rows[0];
-      const installerId = request.assigned_to;
-
-      if (byAssignee && String(installerId) !== String(completedById)) {
-        await client.query('ROLLBACK');
-        return { error: 'NOT_ASSIGNED_TO_YOU' };
-      }
-
-      if (!ALLOWED_FROM.INSTALLED.includes(request.status)) {
-        await client.query('ROLLBACK');
-        return { error: 'ILLEGAL_TRANSITION', status: request.status };
-      }
-
-      if (await this.isSealTaken(client, sealNumber, requestId)) {
-        await client.query('ROLLBACK');
-        return { error: 'SEAL_EXISTS' };
-      }
-
-      const meterResult = await client.query(
-        'SELECT * FROM meters WHERE meter_number = $1 FOR UPDATE',
-        [meterNumber]
-      );
-
-      if (meterResult.rows.length === 0) {
-        await client.query('ROLLBACK');
-        return { error: 'METER_NOT_FOUND' };
-      }
-
-      const meter = meterResult.rows[0];
-
-      if (meter.assignment_status !== 'ASSIGNED' || String(meter.assigned_to) !== String(installerId)) {
-        await client.query('ROLLBACK');
-        return {
-          error: byAssignee ? 'METER_NOT_YOURS' : 'METER_NOT_INSTALLERS',
-          assignmentStatus: meter.assignment_status
-        };
-      }
-
-      // Meter stock belongs to a disco: one disco's meter can't go on another
-      // disco's job, even if the same installer holds both.
-      if (meter.disco_id !== request.disco_id) {
-        await client.query('ROLLBACK');
-        return { error: 'METER_WRONG_DISCO' };
-      }
-
-      if (request.meter_type && meter.phase_type && request.meter_type !== meter.phase_type) {
-        await client.query('ROLLBACK');
-        return { error: 'PHASE_MISMATCH', required: request.meter_type, provided: meter.phase_type };
-      }
-
-      await Meter.markUsedOnInstallation(client, meter.id, requestId);
-
-      await client.query(
-        `UPDATE meter_assignments
-         SET status = 'USED', installation_request_id = $1,
-             released_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-         WHERE meter_id = $2 AND status = 'ASSIGNED'`,
-        [requestId, meter.id]
-      );
-
-      // Price the job from the live price book and freeze it onto the row.
-      // Resolved here rather than at read time because meter_types is edited in
-      // place with no history: valuing a past installation at today's price
-      // would silently restate closed months.
-      //
-      // Prices are per disco, so only this installation's disco's price list
-      // applies. meter_types.name is title case ('Single Phase') while
-      // installation_request.meter_type is upper case, hence upper(name). A
-      // partial unique index allows one active price per name per disco, so
-      // the ORDER BY is only a tiebreaker that should never be needed.
-      //
-      // Some discos' sheets (PHEDC) carry no meter type, so the job is priced
-      // by the phase of the meter actually installed, which is also recorded
-      // on the job below. Jobs that already have a meter type are unaffected.
-      const installedMeterType = request.meter_type || meter.phase_type || null;
-
-      const price = await client.query(
-        `SELECT id, amount FROM meter_types
-         WHERE is_active = true AND disco_id = $2 AND upper(name) = upper($1)
-         ORDER BY created_at DESC, id DESC
-         LIMIT 1`,
-        [installedMeterType, request.disco_id]
-      );
-
-      const priceRow = price.rows[0] || null;
-
-      if (!priceRow) {
-        // Deliberately not fatal. An installer losing a field submission because
-        // an admin deactivated a price is worse than a gap finance can see and
-        // correct; the finance endpoints report these under missingAmountCount.
-        console.warn(
-          `[revenue] no active meter_types price for "${installedMeterType}" (disco ${request.disco_id}) ` +
-          `(installation_request ${requestId}); recording installation without an amount`
-        );
-      }
-
-      const updated = await client.query(
-        `UPDATE installation_request
-         SET status = 'INSTALLED',
-             meter_id = $1, meter_number = $2, seal_number = $3,
-             installation_date = $4, latitude = $5, longitude = $6,
-             installation_photo_url = $7, disco_supervisor = $8,
-             installation_notes = $9, installed_by = $10,
-             payment_amount = $11, meter_type_id = $12,
-             meter_type = COALESCE(meter_type, $14), completed_by = $15,
-             payment_status = 'EARNED', payment_source = 'PRICE_BOOK',
-             reported_at = CURRENT_TIMESTAMP, failure_reason = NULL,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE id = $13
-         RETURNING *`,
-        [
-          meter.id, meter.meter_number, sealNumber || null,
-          installationDate || null, latitude ?? null, longitude ?? null,
-          installationPhotoUrl || null, discoSupervisor || null,
-          notes || null, installerId,
-          priceRow ? priceRow.amount : null,
-          priceRow ? priceRow.id : null,
-          requestId,
-          installedMeterType,
-          completedById
-        ]
-      );
-
       await client.query('COMMIT');
 
       // Re-read for the installer's and completer's names, which RETURNING lacks.
-      return { request: await this.findById(updated.rows[0].id), meterNumber: meter.meter_number };
+      return { request: await this.findById(result.row.id), meterNumber: result.meterNumber };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -541,6 +543,7 @@ class InstallationRequest {
       client.release();
     }
   }
+
 
   /**
    * Whether another installation already carries this seal. A seal is reported
